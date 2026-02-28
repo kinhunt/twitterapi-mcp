@@ -71,7 +71,6 @@ class TwitterAPIMCPServer {
   private server: Server;
   private apiClient: AxiosInstance;
   private apiKey: string;
-  private loginCookie: string | null = null;
 
   constructor() {
     // Get API key from environment
@@ -287,40 +286,57 @@ class TwitterAPIMCPServer {
             },
           } as Tool,
           {
-            name: 'login_user',
-            description: 'Login to Twitter account for write actions (requires username and password)',
+            name: 'get_user_mentions',
+            description: 'Get tweets that mention a specific user. Returns tweets where the user is @mentioned.',
             inputSchema: {
               type: 'object',
               properties: {
                 username: {
                   type: 'string',
-                  description: 'Twitter username or email',
+                  description: 'Twitter username (without @)',
                 },
-                password: {
-                  type: 'string',
-                  description: 'Twitter password',
+                count: {
+                  type: 'number',
+                  description: 'Number of mentions to retrieve (default: 20, max: 100)',
+                  minimum: 1,
+                  maximum: 100,
                 },
               },
-              required: ['username', 'password'],
+              required: ['username'],
             },
           } as Tool,
           {
-            name: 'create_tweet',
-            description: 'Create a new tweet (requires login)',
+            name: 'get_tweet_quotes',
+            description: 'Get quote tweets of a specific tweet.',
             inputSchema: {
               type: 'object',
               properties: {
-                text: {
+                tweet_id: {
                   type: 'string',
-                  description: 'Tweet text (max 280 characters)',
-                  maxLength: 280,
+                  description: 'Tweet ID to get quotes of',
                 },
-                reply_to: {
-                  type: 'string',
-                  description: 'Tweet ID to reply to (optional)',
+                count: {
+                  type: 'number',
+                  description: 'Number of quotes to retrieve (default: 20, max: 100)',
+                  minimum: 1,
+                  maximum: 100,
                 },
               },
-              required: ['text'],
+              required: ['tweet_id'],
+            },
+          } as Tool,
+          {
+            name: 'get_tweet_thread',
+            description: 'Get the full conversation thread context for a tweet, including parent tweets and replies in the thread.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                tweet_id: {
+                  type: 'string',
+                  description: 'Tweet ID to get thread context for',
+                },
+              },
+              required: ['tweet_id'],
             },
           } as Tool,
         ],
@@ -382,17 +398,20 @@ class TwitterAPIMCPServer {
               args.count as number
             );
 
-          case 'login_user':
-            return await this.loginUser(
+          case 'get_user_mentions':
+            return await this.getUserMentions(
               args.username as string,
-              args.password as string
+              args.count as number
             );
 
-          case 'create_tweet':
-            return await this.createTweet(
-              args.text as string,
-              args.reply_to as string
+          case 'get_tweet_quotes':
+            return await this.getTweetQuotes(
+              args.tweet_id as string,
+              args.count as number
             );
+
+          case 'get_tweet_thread':
+            return await this.getTweetThread(args.tweet_id as string);
 
           default:
             throw new McpError(
@@ -423,50 +442,18 @@ class TwitterAPIMCPServer {
         config.headers['x-api-key'] = this.apiKey;
       }
 
-      // Add login cookie for write actions
-      if (this.loginCookie && config.headers) {
-        config.headers['Cookie'] = this.loginCookie;
-      }
-
       const response = await this.apiClient.get(endpoint, config);
       return response.data;
     } catch (error) {
       if (axios.isAxiosError(error)) {
         const statusCode = error.response?.status || 500;
-        const errorMessage = error.response?.data?.error || error.message;
+        const errorMessage = error.response?.data?.error || error.response?.data?.message || error.message;
         throw new Error(`TwitterAPI.io API error (${statusCode}): ${errorMessage}`);
       }
       throw error;
     }
   }
 
-  private async makePostRequest(endpoint: string, data: Record<string, any>): Promise<any> {
-    try {
-      const config: AxiosRequestConfig = {
-        headers: {},
-      };
-
-      // Add API key if available
-      if (this.apiKey && config.headers) {
-        config.headers['x-api-key'] = this.apiKey;
-      }
-
-      // Add login cookie for write actions
-      if (this.loginCookie && config.headers) {
-        config.headers['Cookie'] = this.loginCookie;
-      }
-
-      const response = await this.apiClient.post(endpoint, data, config);
-      return response.data;
-    } catch (error) {
-      if (axios.isAxiosError(error)) {
-        const statusCode = error.response?.status || 500;
-        const errorMessage = error.response?.data?.error || error.message;
-        throw new Error(`TwitterAPI.io API error (${statusCode}): ${errorMessage}`);
-      }
-      throw error;
-    }
-  }
 
   private async getUserByUsername(username: string): Promise<CallToolResult> {
     const data = await this.makeRequest(`/user/info`, { userName: username });
@@ -528,7 +515,7 @@ class TwitterAPIMCPServer {
   }
 
   private async getTweetById(tweetId: string): Promise<CallToolResult> {
-    const data = await this.makeRequest(`/tweets`, { tweet_id: tweetId });
+    const data = await this.makeRequest(`/tweets`, { tweet_ids: tweetId });
     return {
       content: [
         {
@@ -599,56 +586,39 @@ class TwitterAPIMCPServer {
     };
   }
 
-  private async loginUser(username: string, password: string): Promise<CallToolResult> {
-    try {
-      const loginData = await this.makePostRequest('/user_login_v2', {
-        userName: username,
-        password,
-      });
-
-      // Store login cookie for future requests
-      if (loginData.cookie) {
-        this.loginCookie = loginData.cookie;
-      }
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              success: true,
-              message: 'Login successful',
-              user: loginData.user || {},
-            }, null, 2),
-          },
-        ],
-      };
-    } catch (error) {
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              success: false,
-              error: error instanceof Error ? error.message : 'Login failed',
-            }, null, 2),
-          },
-        ],
-      };
-    }
+  private async getUserMentions(username: string, count: number = 20): Promise<CallToolResult> {
+    const data = await this.makeRequest(`/user/mentions`, {
+      userName: username,
+      count: Math.min(count, 100),
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(data, null, 2),
+        },
+      ],
+    };
   }
 
-  private async createTweet(text: string, replyTo?: string): Promise<CallToolResult> {
-    if (!this.loginCookie) {
-      throw new Error('Must login first before creating tweets');
-    }
+  private async getTweetQuotes(tweetId: string, count: number = 20): Promise<CallToolResult> {
+    const data = await this.makeRequest(`/tweet/quotes`, {
+      tweetId: tweetId,
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(data, null, 2),
+        },
+      ],
+    };
+  }
 
-    const tweetData: Record<string, any> = { text };
-    if (replyTo) {
-      tweetData.reply_to = replyTo;
-    }
-
-    const data = await this.makePostRequest('/create_tweet_v2', tweetData);
+  private async getTweetThread(tweetId: string): Promise<CallToolResult> {
+    const data = await this.makeRequest(`/tweet/thread_context`, {
+      tweetId: tweetId,
+    });
     return {
       content: [
         {
